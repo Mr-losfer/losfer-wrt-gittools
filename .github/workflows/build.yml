@@ -1,0 +1,56 @@
+name: build-ipk
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: SDK ${{ matrix.release }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['23.05.5', '24.10.4']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd build-essential rsync python3
+
+      - name: 下载 OpenWrt SDK
+        run: |
+          BASE="https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64/"
+          FILE=$(curl -fsSL "$BASE" | grep -oE 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -n1)
+          echo "SDK: $FILE"
+          curl -fSL -o sdk.tar.zst "$BASE$FILE"
+          mkdir -p sdk
+          tar -xf sdk.tar.zst -C sdk --strip-components=1
+
+      - name: 编译 ipk
+        run: |
+          cd sdk
+          echo "src-link gittools ${{ github.workspace }}" >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install gittools luci-app-gittools
+          make defconfig
+          make package/gittools/compile V=s -j$(nproc)
+          make package/luci-app-gittools/compile V=s -j$(nproc)
+          find bin/packages -name '*.ipk' -print
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipk-${{ matrix.release }}
+          path: sdk/bin/packages/**/*.ipk
+          if-no-files-found: error
+
+      - name: 附加到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: sdk/bin/packages/**/*.ipk

@@ -1,0 +1,11 @@
+{
+	"admin/services/gittools": {
+		"title": "Git 工具",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "gittools/overview"
+		},
+		"icon": "services"
+	}
+}

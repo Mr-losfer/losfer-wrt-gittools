@@ -1,0 +1,171 @@
+#!/bin/sh
+# ---------------------------------------------------------------------------
+# losfer-wrt-gittools - 管理页 JSON API (uhttpd CGI)
+# 位置：/www/cgi-bin/gittools
+#
+# 安全：所有请求都要求带有效的 LuCI 会话 Cookie（sysauth*），
+#       避免局域网里任何人直接 POST 改你的 DNS / 防火墙。
+#       调试时如需放行，创建 /etc/gittools/noauth 文件即可。
+# ---------------------------------------------------------------------------
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+GITTOOLS=/usr/sbin/gittools
+NOAUTH_FILE=/etc/gittools/noauth
+
+CORS=""
+json() { # json <body>
+	printf 'Content-Type: application/json; charset=utf-8\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf 'X-Content-Type-Options: nosniff\r\n'
+	printf '\r\n'
+	printf '%s\n' "$1"
+}
+
+fail() { # fail <http-status> <code> <message>
+	case "$1" in
+	403) printf 'Status: 403 Forbidden\r\n' ;;
+	400) printf 'Status: 400 Bad Request\r\n' ;;
+	500) printf 'Status: 500 Internal Server Error\r\n' ;;
+	esac
+	json "{\"ok\":false,\"code\":\"$2\",\"msg\":\"$3\"}"
+	exit 0
+}
+
+# ---- 会话校验 -------------------------------------------------------------
+check_auth() {
+	[ -f "$NOAUTH_FILE" ] && return 0
+	sid=""
+	oldifs="$IFS"
+	IFS=';'
+	for kv in ${HTTP_COOKIE:-}; do
+		case "$kv" in
+		*sysauth*=*) sid=${kv#*=} ;;
+		esac
+	done
+	IFS="$oldifs"
+	[ -z "$sid" ] && return 1
+	ubus call session get "{\"ubus_rpc_session\":\"$sid\"}" 2>/dev/null | grep -q '"valid"[[:space:]]*:[[:space:]]*true'
+}
+
+# ---- URL 解码 -------------------------------------------------------------
+urldecode() {
+	printf '%b' "$(printf '%s' "$1" | sed 's/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
+}
+
+# ---- 读请求 ---------------------------------------------------------------
+QS="${QUERY_STRING:-}"
+METHOD="${REQUEST_METHOD:-GET}"
+
+action=""
+for kv in $(printf '%s' "$QS" | tr '&' ' '); do
+	case "$kv" in
+	a=*) action="${kv#a=}" ;;
+	esac
+done
+
+body=""
+if [ "$METHOD" = "POST" ]; then
+	len="${CONTENT_LENGTH:-0}"
+	case "$len" in '' | *[!0-9]*) len=0 ;; esac
+	[ "$len" -gt 131072 ] && fail 400 body-too-large "请求体过大"
+	if [ "$len" -gt 0 ]; then
+		body=$(dd bs=1 count="$len" 2>/dev/null)
+	fi
+	for kv in $(printf '%s' "$body" | tr '&' ' '); do
+		k=${kv%%=*}
+		v=${kv#*=}
+		[ "$k" = "a" ] && action=$(urldecode "$v")
+	done
+fi
+
+[ -z "$action" ] && fail 400 no-action "缺少 a 参数"
+check_auth || fail 403 unauthorized "未登录或会话已过期，请先登录 LuCI 后台"
+
+# ---- 分发 -----------------------------------------------------------------
+case "$action" in
+status)
+	$GITTOOLS json
+	;;
+log)
+	$GITTOOLS log 150
+	;;
+diag)
+	txt=$($GITTOOLS diag 2>&1 | tr '\n' ' ')
+	json "{\"ok\":true,\"text\":\"$(printf '%s' "$txt" | sed 's/"/\\"/g')\"}"
+	;;
+target)
+	tt=$($GITTOOLS test 2>&1)
+	json "{\"ok\":true,\"msg\":\"$tt\"}"
+	;;
+save)
+	GT_ENABLED=""
+	GT_INTERVAL=""
+	GT_TARGET=""
+	GT_DOMAINS=""
+	GT_SOURCES=""
+	GT_HIJACK=""
+	GT_ICMP=""
+	GT_AUTOREPAIR=""
+	for kv in $(printf '%s' "$body" | tr '&' ' '); do
+		k=${kv%%=*}
+		v=$(urldecode "${kv#*=}")
+		case "$k" in
+		enabled) GT_ENABLED="$v" ;;
+		interval) GT_INTERVAL="$v" ;;
+		target) GT_TARGET="$v" ;;
+		domains) GT_DOMAINS="$v" ;;
+		sources) GT_SOURCES="$v" ;;
+		hijack) GT_HIJACK="$v" ;;
+		icmp) GT_ICMP="$v" ;;
+		autorepair) GT_AUTOREPAIR="$v" ;;
+		esac
+	done
+	export GT_ENABLED GT_INTERVAL GT_TARGET GT_DOMAINS GT_SOURCES GT_HIJACK GT_ICMP GT_AUTOREPAIR
+	r=$($GITTOOLS config-import 2>&1)
+	json "{\"ok\":true,\"msg\":\"配置已保存\",\"detail\":\"$(printf '%s' "$r" | sed 's/"/\\"/g' | tr '\n' ' ')\"}"
+	;;
+check)
+	if [ -d /var/run/gittools/lock ]; then
+		json '{"ok":true,"started":false,"msg":"已有检测在进行中"}'
+		exit 0
+	fi
+	( if command -v setsid >/dev/null 2>&1; then
+		setsid $GITTOOLS check >/dev/null 2>&1 &
+	else
+		$GITTOOLS check >/dev/null 2>&1 &
+	fi ) </dev/null >/dev/null 2>&1
+	json '{"ok":true,"started":true,"msg":"检测已开始"}'
+	;;
+repair)
+	dom=""
+	for kv in $(printf '%s' "$body" | tr '&' ' '); do
+		k=${kv%%=*}
+		if [ "$k" = "domain" ]; then dom=$(urldecode "${kv#*=}"); fi
+	done
+	if [ -d /var/run/gittools/lock ]; then
+		json '{"ok":true,"started":false,"msg":"已有任务在进行中"}'
+		exit 0
+	fi
+	( if command -v setsid >/dev/null 2>&1; then
+		setsid $GITTOOLS repair "$dom" >/dev/null 2>&1 &
+	else
+		$GITTOOLS repair "$dom" >/dev/null 2>&1 &
+	fi ) </dev/null >/dev/null 2>&1
+	if [ -n "$dom" ]; then
+		json "{\"ok\":true,\"started\":true,\"msg\":\"正在为 $dom 重新优选 IP\"}"
+	else
+		json '{"ok":true,"started":true,"msg":"正在进行全部重新优选"}'
+	fi
+	;;
+apply)
+	$GITTOOLS apply >/dev/null 2>&1
+	json '{"ok":true,"msg":"已按当前记录重写 hosts"}'
+	;;
+restore)
+	$GITTOOLS restore >/dev/null 2>&1
+	json '{"ok":true,"msg":"已移除托管块，hosts 恢复原样"}'
+	;;
+*)
+	fail 400 unknown-action "未知操作: $action"
+	;;
+esac

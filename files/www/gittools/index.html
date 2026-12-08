@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Git 工具 · losfer-wrt-gittools</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='10' fill='%2334d399'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#080b0f;
+    --bg-2:#0c1116;
+    --panel:rgba(22,29,36,.72);
+    --panel-solid:#141b21;
+    --line:rgba(255,255,255,.075);
+    --line-2:rgba(255,255,255,.13);
+    --txt:#e8eef4;
+    --txt-2:#94a3b1;
+    --txt-3:#61707e;
+    --acc:#34d399;
+    --acc-2:#22c55e;
+    --warn:#f5a524;
+    --bad:#f4525a;
+    --violet:#8b5cf6;
+    --cyan:#22d3ee;
+    --r-lg:18px;
+    --r-md:12px;
+    --r-sm:9px;
+    --sh:0 1px 2px rgba(0,0,0,.3), 0 12px 32px -12px rgba(0,0,0,.7);
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;
+    font-family:var(--sans);
+    color:var(--txt);
+    background:
+      radial-gradient(1200px 600px at 12% -10%, rgba(52,211,153,.10), transparent 60%),
+      radial-gradient(900px 500px at 92% 0%, rgba(139,92,246,.10), transparent 55%),
+      radial-gradient(700px 400px at 50% 110%, rgba(34,211,238,.06), transparent 60%),
+      var(--bg);
+    -webkit-font-smoothing:antialiased;
+    line-height:1.5;
+    font-size:14px;
+  }
+  ::selection{background:rgba(52,211,153,.28)}
+  /* ---------- 通用 ---------- */
+  .wrap{max-width:1180px;margin:0 auto;padding:22px 20px 56px}
+  .card{
+    background:var(--panel);
+    border:1px solid var(--line);
+    border-radius:var(--r-lg);
+    box-shadow:var(--sh);
+    backdrop-filter:blur(14px) saturate(120%);
+    -webkit-backdrop-filter:blur(14px) saturate(120%);
+  }
+  .card-h{
+    display:flex;align-items:center;gap:10px;
+    padding:16px 18px;border-bottom:1px solid var(--line);
+  }
+  .card-h h2{margin:0;font-size:14px;font-weight:600;letter-spacing:.01em}
+  .card-h .sub{color:var(--txt-3);font-size:12px;font-weight:400}
+  .card-b{padding:18px}
+  .grow{flex:1}
+  .mono{font-family:var(--mono);font-variant-ligatures:none}
+  .muted{color:var(--txt-2)}
+  .dim{color:var(--txt-3)}
+  .tiny{font-size:12px}
+  /* ---------- 顶栏 ---------- */
+  header.top{
+    position:sticky;top:0;z-index:40;
+    background:rgba(8,11,15,.78);
+    backdrop-filter:blur(16px) saturate(140%);
+    -webkit-backdrop-filter:blur(16px) saturate(140%);
+    border-bottom:1px solid var(--line);
+  }
+  .top-in{max-width:1180px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:14px}
+  .brand{display:flex;align-items:center;gap:11px;min-width:0}
+  .logo{
+    width:36px;height:36px;border-radius:11px;display:grid;place-items:center;flex:0 0 auto;
+    background:linear-gradient(145deg,rgba(52,211,153,.22),rgba(139,92,246,.22));
+    border:1px solid rgba(52,211,153,.35);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.12), 0 6px 18px -8px rgba(52,211,153,.5);
+  }
+  .logo svg{width:19px;height:19px;stroke:#7ef0c0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .brand h1{margin:0;font-size:15px;font-weight:650;letter-spacing:.01em;white-space:nowrap}
+  .brand p{margin:0;font-size:11.5px;color:var(--txt-3);letter-spacing:.03em}
+  /* ---------- 状态药丸 ---------- */
+  .pill{
+    display:inline-flex;align-items:center;gap:7px;
+    padding:6px 12px;border-radius:999px;
+    font-size:12px;font-weight:550;letter-spacing:.01em;
+    border:1px solid var(--line-2);background:rgba(255,255,255,.035);
+    white-space:nowrap;
+  }
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--txt-3);flex:0 0 auto}
+  .pill[data-s="ok"]{color:#8bf0c3;border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.10)}
+  .pill[data-s="ok"] .dot{background:var(--acc);box-shadow:0 0 0 3px rgba(52,211,153,.18)}
+  .pill[data-s="bad"]{color:#ffb0b4;border-color:rgba(244,82,90,.38);background:rgba(244,82,90,.12)}
+  .pill[data-s="bad"] .dot{background:var(--bad);box-shadow:0 0 0 3px rgba(244,82,90,.18)}
+  .pill[data-s="warn"]{color:#ffd79a;border-color:rgba(245,165,36,.35);background:rgba(245,165,36,.10)}
+  .pill[data-s="warn"] .dot{background:var(--warn);box-shadow:0 0 0 3px rgba(245,165,36,.16)}
+  .pill[data-s="run"]{color:#a5b4fc;border-color:rgba(139,92,246,.4);background:rgba(139,92,246,.12)}
+  .pill[data-s="run"] .dot{background:#a78bfa;animation:pulse 1.3s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+  /* ---------- 开关 ---------- */
+  .switch{position:relative;display:inline-block;width:44px;height:25px;flex:0 0 auto}
+  .switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:2}
+  .track{position:absolute;inset:0;border-radius:999px;background:rgba(255,255,255,.10);border:1px solid var(--line-2);transition:background .22s,border-color .22s}
+  .knob{position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#7c8894;transition:transform .22s cubic-bezier(.34,1.56,.64,1),background .22s;z-index:1}
+  .switch input:checked ~ .track{background:linear-gradient(90deg,rgba(52,211,153,.85),rgba(34,197,94,.85));border-color:transparent}
+  .switch input:checked ~ .knob{transform:translateX(19px);background:#08130e}
+  .switch input:focus-visible ~ .track{outline:2px solid rgba(52,211,153,.55);outline-offset:2px}
+  .switch input:disabled ~ .track{opacity:.45}
+  /* ---------- 按钮 ---------- */
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:7px;
+    padding:9px 15px;border-radius:10px;font-size:13px;font-weight:560;font-family:inherit;
+    border:1px solid var(--line-2);background:rgba(255,255,255,.045);color:var(--txt);
+    cursor:pointer;transition:transform .12s,background .18s,border-color .18s,box-shadow .18s;
+    text-decoration:none;white-space:nowrap;
+  }
+  .btn:hover{background:rgba(255,255,255,.085);border-color:rgba(255,255,255,.2)}
+  .btn:active{transform:translateY(1px)}
+  .btn:focus-visible{outline:2px solid rgba(52,211,153,.6);outline-offset:2px}
+  .btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
+  .btn svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .btn-primary{
+    background:linear-gradient(135deg,rgba(52,211,153,.95),rgba(22,163,120,.95));
+    color:#062018;border-color:rgba(52,211,153,.5);font-weight:650;
+    box-shadow:0 8px 22px -10px rgba(52,211,153,.6), inset 0 1px 0 rgba(255,255,255,.2);
+  }
+  .btn-primary:hover{background:linear-gradient(135deg,#4ade9f,#22c55e);border-color:rgba(52,211,153,.7)}
+  .btn-danger{color:#ffb0b4;border-color:rgba(244,82,90,.32);background:rgba(244,82,90,.09)}
+  .btn-danger:hover{background:rgba(244,82,90,.16);border-color:rgba(244,82,90,.5)}
+  .btn-sm{padding:6px 11px;font-size:12px;border-radius:8px}
+  /* ---------- 统计卡 ---------- */
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:20px 0}
+  .stat{padding:15px 16px;position:relative;overflow:hidden}
+  .stat::after{
+    content:"";position:absolute;inset:auto -30% -60% auto;width:120px;height:120px;border-radius:50%;
+    background:radial-gradient(circle,rgba(52,211,153,.16),transparent 70%);pointer-events:none;
+  }
+  .stat .k{font-size:11.5px;color:var(--txt-3);letter-spacing:.05em;text-transform:uppercase;font-weight:600}
+  .stat .v{margin-top:7px;font-size:22px;font-weight:640;letter-spacing:-.01em;display:flex;align-items:baseline;gap:6px}
+  .stat .v small{font-size:12px;font-weight:500;color:var(--txt-2)}
+  .stat .n{margin-top:3px;font-size:11.5px;color:var(--txt-3)}
+  /* ---------- 布局 ---------- */
+  .grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:14px;align-items:start}
+  .stack{display:flex;flex-direction:column;gap:14px}
+  /* ---------- 表格 ---------- */
+  .table-wrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{
+    text-align:left;font-size:11px;font-weight:650;letter-spacing:.06em;text-transform:uppercase;
+    color:var(--txt-3);padding:10px 14px;border-bottom:1px solid var(--line);white-space:nowrap;
+  }
+  td{padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.045);vertical-align:middle}
+  tbody tr:last-child td{border-bottom:0}
+  tbody tr{transition:background .15s}
+  tbody tr:hover{background:rgba(255,255,255,.022)}
+  td.dom{font-family:var(--mono);font-size:12.5px;color:#cfe0ee}
+  td.ip{font-family:var(--mono);font-size:12.5px;color:var(--acc)}
+  .badge{
+    display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;
+    font-size:11px;font-weight:600;letter-spacing:.01em;border:1px solid transparent;
+    white-space:nowrap;
+  }
+  .badge.ok{color:#8bf0c3;background:rgba(52,211,153,.11);border-color:rgba(52,211,153,.28)}
+  .badge.bad{color:#ffb0b4;background:rgba(244,82,90,.11);border-color:rgba(244,82,90,.28)}
+  .badge.warn{color:#ffd79a;background:rgba(245,165,36,.10);border-color:rgba(245,165,36,.26)}
+  .badge.idle{color:var(--txt-2);background:rgba(255,255,255,.05);border-color:var(--line-2)}
+  .badge.run{color:#c7d2fe;background:rgba(139,92,246,.13);border-color:rgba(139,92,246,.3)}
+  /* ---------- 表单 ---------- */
+  .field{display:flex;flex-direction:column;gap:7px;margin-bottom:15px}
+  .field:last-child{margin-bottom:0}
+  .label{font-size:12px;font-weight:600;color:var(--txt-2);display:flex;align-items:center;gap:7px}
+  .label .hint{font-weight:400;color:var(--txt-3);font-size:11.5px}
+  input[type=text],input[type=number],textarea,select{
+    width:100%;padding:9px 11px;border-radius:9px;font-family:inherit;font-size:13px;
+    background:rgba(0,0,0,.32);color:var(--txt);border:1px solid var(--line-2);
+    transition:border-color .16s,box-shadow .16s,background .16s;
+  }
+  input[type=number]{font-family:var(--mono)}
+  textarea{font-family:var(--mono);font-size:12.5px;resize:vertical;min-height:74px;line-height:1.7}
+  input:focus,textarea:focus,select:focus{
+    outline:none;border-color:rgba(52,211,153,.55);background:rgba(0,0,0,.45);
+    box-shadow:0 0 0 3px rgba(52,211,153,.12);
+  }
+  input::placeholder,textarea::placeholder{color:#4c5a66}
+  .chips{display:flex;flex-wrap:wrap;gap:7px}
+  .chip{
+    padding:5px 11px;border-radius:999px;font-size:12px;cursor:pointer;
+    border:1px solid var(--line-2);background:rgba(255,255,255,.03);color:var(--txt-2);
+    transition:all .16s;font-family:inherit;
+  }
+  .chip:hover{border-color:rgba(52,211,153,.4);color:var(--txt)}
+  .chip[data-on="1"]{background:rgba(52,211,153,.16);border-color:rgba(52,211,153,.45);color:#8bf0c3;font-weight:600}
+  .checks{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .check{
+    display:flex;align-items:center;gap:9px;padding:8px 11px;border-radius:9px;cursor:pointer;
+    border:1px solid var(--line);background:rgba(255,255,255,.022);font-size:12.5px;
+    transition:all .16s;
+  }
+  .check:hover{border-color:var(--line-2);background:rgba(255,255,255,.045)}
+  .check input{accent-color:#34d399;width:15px;height:15px;margin:0;cursor:pointer}
+  .check span{color:var(--txt-2)}
+  .check:has(input:checked){border-color:rgba(52,211,153,.34);background:rgba(52,211,153,.08)}
+  .check:has(input:checked) span{color:var(--txt)}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.045)}
+  .row:last-child{border-bottom:0;padding-bottom:0}
+  .row .t{font-size:13px;font-weight:520}
+  .row .d{font-size:11.5px;color:var(--txt-3);margin-top:2px;max-width:250px}
+  /* ---------- 日志 ---------- */
+  .log{
+    margin:0;padding:14px 16px;max-height:330px;overflow:auto;
+    font-family:var(--mono);font-size:12px;line-height:1.85;color:#a9bac8;
+    white-space:pre-wrap;word-break:break-all;background:rgba(0,0,0,.28);
+    border-radius:0 0 var(--r-lg) var(--r-lg);
+  }
+  .log::-webkit-scrollbar{width:9px;height:9px}
+  .log::-webkit-scrollbar-thumb{background:rgba(255,255,255,.13);border-radius:99px}
+  .log::-webkit-scrollbar-track{background:transparent}
+  /* ---------- 提示 ---------- */
+  .note{
+    display:flex;gap:9px;padding:10px 12px;border-radius:10px;font-size:12px;line-height:1.6;
+    background:rgba(34,211,238,.07);border:1px solid rgba(34,211,238,.2);color:#a5e8f3;
+  }
+  .note svg{width:15px;height:15px;flex:0 0 auto;margin-top:1px;fill:none;stroke:currentColor;stroke-width:2}
+  .note.warn{background:rgba(245,165,36,.08);border-color:rgba(245,165,36,.24);color:#ffd79a}
+  /* ---------- toast ---------- */
+  #toasts{position:fixed;right:18px;bottom:18px;z-index:90;display:flex;flex-direction:column;gap:9px;pointer-events:none}
+  .toast{
+    pointer-events:auto;min-width:210px;max-width:340px;padding:11px 14px;border-radius:11px;
+    background:rgba(20,27,33,.96);border:1px solid var(--line-2);box-shadow:0 16px 40px -12px rgba(0,0,0,.85);
+    font-size:12.5px;display:flex;gap:9px;align-items:flex-start;
+    animation:tin .26s cubic-bezier(.2,.9,.3,1.2);
+  }
+  .toast .bar{width:3px;border-radius:99px;align-self:stretch;background:var(--acc);flex:0 0 auto}
+  .toast.err .bar{background:var(--bad)}
+  .toast.warn .bar{background:var(--warn)}
+  @keyframes tin{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:none}}
+  /* ---------- 遮罩 ---------- */
+  #gate{position:fixed;inset:0;z-index:80;display:none;place-items:center;padding:22px;
+    background:rgba(6,9,12,.86);backdrop-filter:blur(8px)}
+  #gate.on{display:grid}
+  /* ---------- 响应式 ---------- */
+  @media (max-width:1000px){
+    .grid{grid-template-columns:1fr}
+    .stats{grid-template-columns:1fr 1fr}
+  }
+  @media (max-width:620px){
+    .wrap{padding:16px 13px 44px}
+    .top-in{padding:10px 13px}
+    .brand p{display:none}
+    .stats{gap:10px}
+    .stat .v{font-size:19px}
+    .checks{grid-template-columns:1fr}
+    .card-b{padding:14px}
+    th,td{padding:9px 11px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{animation-duration:.01ms !important;transition-duration:.01ms !important}
+  }
+  .skel{color:transparent !important;background:linear-gradient(90deg,rgba(255,255,255,.05),rgba(255,255,255,.11),rgba(255,255,255,.05));border-radius:5px;animation:sh 1.4s infinite}
+  @keyframes sh{0%{background-position:-200px 0}100%{background-position:200px 0}}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="top-in">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24"><path d="M6 3v12"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v3a3 3 0 0 1-3 3H9"/></svg>
+      </div>
+      <div>
+        <h1>Git 工具</h1>
+        <p>losfer-wrt-gittools · hosts 级 GitHub 解析修复</p>
+      </div>
+    </div>
+    <div class="grow"></div>
+    <span class="pill" id="heroPill" data-s="idle"><i class="dot"></i><span id="heroText">加载中…</span></span>
+    <label class="switch" title="总开关：关闭后不再定时检测">
+      <input type="checkbox" id="swMain" aria-label="启用定时检测">
+      <span class="track"></span><span class="knob"></span>
+    </label>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <section class="stats">
+    <div class="card stat">
+      <div class="k">当前状态</div>
+      <div class="v" id="sState">—</div>
+      <div class="n" id="sStateN">等待首次检测</div>
+    </div>
+    <div class="card stat">
+      <div class="k">生效记录</div>
+      <div class="v" id="sHosts">—<small>条</small></div>
+      <div class="n">/etc/hosts 托管块</div>
+    </div>
+    <div class="card stat">
+      <div class="k">定时检测</div>
+      <div class="v" id="sTimer">—</div>
+      <div class="n" id="sTimerN">默认每小时</div>
+    </div>
+    <div class="card stat">
+      <div class="k">主页自检</div>
+      <div class="v" id="sTarget">—</div>
+      <div class="n" id="sTargetN">curl 目标</div>
+    </div>
+  </section>
+
+  <div class="grid">
+
+    <!-- 左：域名表 -->
+    <section class="card">
+      <div class="card-h">
+        <h2>托管域名</h2>
+        <span class="sub" id="domCount"></span>
+        <div class="grow"></div>
+        <button class="btn btn-sm" id="btnRepairAll">
+          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>
+          全部重新优选
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>域名</th><th>当前 IP</th><th>握手</th><th>HTTPS</th><th>ICMP</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="rows">
+            <tr><td colspan="6" class="dim" style="text-align:center;padding:26px">加载中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 右：操作 + 设置 -->
+    <div class="stack">
+
+      <section class="card">
+        <div class="card-h"><h2>检测与修复</h2></div>
+        <div class="card-b">
+          <div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:13px">
+            <button class="btn btn-primary" id="btnCheck" style="flex:1 1 140px">
+              <svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4 20-7Z"/></svg>
+              立即检测
+            </button>
+            <button class="btn" id="btnApply" style="flex:1 1 100px">
+              <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+              重写 hosts
+            </button>
+          </div>
+          <div style="display:flex;gap:9px;flex-wrap:wrap">
+            <button class="btn btn-sm" id="btnTarget" style="flex:1">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              测试主页
+            </button>
+            <button class="btn btn-sm btn-danger" id="btnRestore" style="flex:1">
+              <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+              还原 hosts
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-h">
+          <h2>设置</h2>
+          <span class="sub">改动即时生效</span>
+        </div>
+        <div class="card-b">
+
+          <div class="field">
+            <div class="label">检测间隔 <span class="hint">秒，默认 3600</span></div>
+            <div class="chips" id="chipsInterval">
+              <button class="chip" data-v="900">15 分钟</button>
+              <button class="chip" data-v="1800">30 分钟</button>
+              <button class="chip" data-v="3600" data-on="1">1 小时</button>
+              <button class="chip" data-v="10800">3 小时</button>
+              <button class="chip" data-v="21600">6 小时</button>
+              <button class="chip" data-v="86400">24 小时</button>
+            </div>
+            <input type="number" id="inInterval" min="60" max="604800" step="60" value="3600">
+          </div>
+
+          <div class="field">
+            <div class="label">curl 检测地址 <span class="hint">你填的 GitHub 主页</span></div>
+            <input type="text" id="inTarget" placeholder="https://github.com/Mr-losfer" spellcheck="false">
+          </div>
+
+          <div class="field">
+            <div class="label">托管域名 <span class="hint">空格分隔</span></div>
+            <textarea id="inDomains" spellcheck="false"></textarea>
+          </div>
+
+          <div class="field">
+            <div class="label">IP 查询来源</div>
+            <div class="checks" id="inSources">
+              <label class="check"><input type="checkbox" value="ali"><span>阿里 DoH</span></label>
+              <label class="check"><input type="checkbox" value="tencent"><span>腾讯 DoH</span></label>
+              <label class="check"><input type="checkbox" value="google"><span>Google DoH</span></label>
+              <label class="check"><input type="checkbox" value="cf"><span>Cloudflare</span></label>
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="t">自动修复</div>
+              <div class="d">检测到异常时自动换 IP</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="swAuto" checked><span class="track"></span><span class="knob"></span></label>
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="t">ICMP 检测</div>
+              <div class="d">ping 连通性，仅作参考展示</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="swIcmp" checked><span class="track"></span><span class="knob"></span></label>
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="t">强制局域网 DNS</div>
+              <div class="d">劫持 53 端口到本机，防止设备自带 DNS 绕过</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="swHijack"><span class="track"></span><span class="knob"></span></label>
+          </div>
+
+          <div style="margin-top:16px;display:flex;gap:9px">
+            <button class="btn btn-primary" id="btnSave" style="flex:1">
+              <svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
+              保存设置
+            </button>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <!-- 日志 -->
+  <section class="card" style="margin-top:14px">
+    <div class="card-h">
+      <h2>运行日志</h2>
+      <span class="sub" id="logCount"></span>
+      <div class="grow"></div>
+      <button class="btn btn-sm" id="btnLog">
+        <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>
+        刷新
+      </button>
+    </div>
+    <pre class="log" id="logBox">加载中…</pre>
+  </section>
+
+  <p class="dim tiny" style="text-align:center;margin:22px 0 0">
+    原理：DoH 取真实 IP → TLS 证书校验 + 握手测速优选 → 写入 /etc/hosts 托管块 → reload dnsmasq。
+    所有连本机 WiFi 的设备都会跟随该解析。
+  </p>
+</div>
+
+<div id="toasts"></div>
+<div id="gate">
+  <div class="card" style="max-width:400px;padding:26px;text-align:center">
+    <div style="font-size:15px;font-weight:600;margin-bottom:8px">需要登录</div>
+    <p class="muted tiny" style="margin:0 0 16px">这个页面会修改路由器 DNS 与防火墙，所以要求先登录 LuCI 后台。</p>
+    <a class="btn btn-primary" href="/cgi-bin/luci/">前往登录</a>
+  </div>
+</div>
+
+<script>
+(function(){
+  'use strict';
+
+  var API = '/cgi-bin/gittools';
+  var state = null;
+  var busy = false;
+
+  // ---------------- 工具 ----------------
+  function $(id){ return document.getElementById(id); }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+
+  function toast(msg, kind){
+    var box = $('toasts');
+    var el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.innerHTML = '<i class="bar"></i><div>' + esc(msg) + '</div>';
+    box.appendChild(el);
+    setTimeout(function(){
+      el.style.transition = 'opacity .25s, transform .25s';
+      el.style.opacity = '0'; el.style.transform = 'translateY(8px)';
+      setTimeout(function(){ el.remove(); }, 260);
+    }, kind === 'err' ? 5200 : 3000);
+  }
+
+  function api(action, data){
+    var body = 'a=' + encodeURIComponent(action);
+    if (data) {
+      Object.keys(data).forEach(function(k){
+        body += '&' + encodeURIComponent(k) + '=' + encodeURIComponent(data[k] == null ? '' : data[k]);
+      });
+    }
+    return fetch(API, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body
+    }).then(function(r){
+      if (r.status === 403) { $('gate').classList.add('on'); throw new Error('forbidden'); }
+      return r.json();
+    });
+  }
+
+  function fmtDur(sec){
+    sec = parseInt(sec, 10) || 0;
+    if (sec % 86400 === 0 && sec >= 86400) return (sec / 86400) + ' 天';
+    if (sec % 3600 === 0 && sec >= 3600) return (sec / 3600) + ' 小时';
+    if (sec % 60 === 0 && sec >= 60) return (sec / 60) + ' 分钟';
+    return sec + ' 秒';
+  }
+  function fmtAgo(ts){
+    ts = parseInt(ts, 10) || 0;
+    if (!ts) return '从未';
+    var d = Math.floor(Date.now() / 1000) - ts;
+    if (d < 0) d = 0;
+    if (d < 60) return d + ' 秒前';
+    if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
+    if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
+    return Math.floor(d / 86400) + ' 天前';
+  }
+
+  // ---------------- 渲染 ----------------
+  function verdictOf(st){
+    if (!st) return 'idle';
+    if (st.checking) return 'run';
+    if (st.last && st.last.result === 'ok') return 'ok';
+    if (st.last && st.last.result === 'fail') return 'bad';
+    return 'idle';
+  }
+
+  function render(st){
+    state = st;
+    var cfg = st.cfg || {}, last = st.last || {}, items = st.items || [];
+
+    // 顶栏
+    var v = verdictOf(st);
+    var pill = $('heroPill'), txt = $('heroText');
+    pill.dataset.s = v;
+    txt.textContent = v === 'ok' ? '运行正常'
+      : v === 'bad' ? '存在异常'
+      : v === 'run' ? '检测中…'
+      : '未检测';
+
+    // 开关
+    $('swMain').checked = String(cfg.enabled) === '1';
+
+    // 统计
+    var badN = items.filter(function(i){ return i.https !== 'ok'; }).length;
+    $('sState').innerHTML = v === 'ok'
+      ? '<span style="color:var(--acc)">正常</span>'
+      : v === 'bad' ? '<span style="color:var(--bad)">' + badN + ' 个异常</span>'
+      : v === 'run' ? '<span style="color:#a78bfa">检测中</span>'
+      : '<span class="dim">未知</span>';
+    $('sStateN').textContent = '上次检测 ' + fmtAgo(last.run);
+
+    $('sHosts').innerHTML = (st.hosts_count || 0) + '<small>条</small>';
+    $('sTimer').textContent = String(cfg.enabled) === '1' ? ('每 ' + fmtDur(cfg.interval)) : '已暂停';
+    $('sTimerN').textContent = String(cfg.enabled) === '1' ? 'procd 守护进程' : '开关已关闭';
+
+    var code = String(last.target_code || '0');
+    $('sTarget').innerHTML = code === '000'
+      ? '<span style="color:var(--bad)">失败</span>'
+      : code === '0' ? '<span class="dim">—</span>'
+      : '<span style="color:var(--acc)">' + esc(code) + '</span>';
+    $('sTargetN').textContent = last.target_ms && last.target_ms !== '0'
+      ? ('耗时 ' + last.target_ms + ' ms') : 'curl 目标';
+
+    // 域名表
+    $('domCount').textContent = items.length + ' 个';
+    var rows = items.map(function(it){
+      var https = it.https === 'ok'
+        ? '<span class="badge ok">正常</span>'
+        : it.https === 'fail' ? '<span class="badge bad">异常</span>'
+        : '<span class="badge idle">待检测</span>';
+      var ping = it.ping === 'ok' ? '<span class="badge ok">通</span>'
+        : it.ping === 'fail' ? '<span class="badge warn">不通</span>'
+        : '<span class="badge idle">—</span>';
+      var lat = it.lat ? esc(it.lat) + ' <span class="dim tiny">ms</span>' : '<span class="dim">—</span>';
+      return '<tr>'
+        + '<td class="dom">' + esc(it.domain) + '</td>'
+        + '<td class="ip">' + (it.ip ? esc(it.ip) : '<span class="dim">未记录</span>') + '</td>'
+        + '<td class="mono tiny">' + lat + '</td>'
+        + '<td>' + https + '</td>'
+        + '<td>' + ping + '</td>'
+        + '<td style="text-align:right"><button class="btn btn-sm" data-repair="' + esc(it.domain) + '">优选</button></td>'
+        + '</tr>';
+    }).join('');
+    $('rows').innerHTML = rows || '<tr><td colspan="6" class="dim" style="text-align:center;padding:26px">没有配置域名</td></tr>';
+
+    // 表单（只在非聚焦时回填，避免打断输入）
+    var a = document.activeElement;
+    if (!a || a.id !== 'inInterval') $('inInterval').value = cfg.interval;
+    if (!a || a.id !== 'inTarget') $('inTarget').value = cfg.target || '';
+    if (!a || a.id !== 'inDomains') $('inDomains').value = (items.map(function(i){ return i.domain; }).join(' '));
+    $('swAuto').checked = String(cfg.auto_repair) === '1';
+    $('swIcmp').checked = String(cfg.icmp) === '1';
+    $('swHijack').checked = String(cfg.hijack) === '1';
+
+    var srcs = String(cfg.sources || '').split(/\s+/);
+    [].forEach.call($('inSources').querySelectorAll('input'), function(cb){
+      cb.checked = srcs.indexOf(cb.value) >= 0;
+    });
+
+    [].forEach.call($('chipsInterval').querySelectorAll('.chip'), function(c){
+      c.dataset.on = (String(c.dataset.v) === String(cfg.interval)) ? '1' : '0';
+    });
+
+    // 忙状态
+    var running = !!st.checking || !!st.busy;
+    $('btnCheck').disabled = running;
+    $('btnCheck').innerHTML = running
+      ? '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg> 进行中…'
+      : '<svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4 20-7Z"/></svg> 立即检测';
+    $('btnRepairAll').disabled = running;
+  }
+
+  // ---------------- 数据 ----------------
+  function refresh(){
+    return api('status').then(render).catch(function(e){
+      if (e && e.message !== 'forbidden') console.warn(e);
+    });
+  }
+
+  function loadLog(){
+    return api('log').then(function(r){
+      if (!r.ok) return;
+      var lines = r.lines || [];
+      $('logBox').textContent = lines.length ? lines.join('\n') : '(暂无日志)';
+      $('logCount').textContent = lines.length + ' 行';
+      var box = $('logBox');
+      box.scrollTop = box.scrollHeight;
+    }).catch(function(){});
+  }
+
+  // ---------------- 动作 ----------------
+  function save(){
+    var doms = $('inDomains').value.replace(/\n/g, ' ').trim();
+    var srcs = [].filter.call($('inSources').querySelectorAll('input'), function(c){ return c.checked; })
+      .map(function(c){ return c.value; }).join(' ');
+    if (!srcs) { toast('至少要选一个 IP 来源', 'err'); return; }
+    var iv = parseInt($('inInterval').value, 10);
+    if (!iv || iv < 60) { toast('间隔不能小于 60 秒', 'err'); return; }
+
+    var btn = $('btnSave');
+    btn.disabled = true;
+    api('save', {
+      enabled: $('swMain').checked ? '1' : '0',
+      interval: iv,
+      target: $('inTarget').value.trim(),
+      domains: doms,
+      sources: srcs,
+      hijack: $('swHijack').checked ? '1' : '0',
+      icmp: $('swIcmp').checked ? '1' : '0',
+      autorepair: $('swAuto').checked ? '1' : '0'
+    }).then(function(r){
+      if (r.ok) { toast('设置已保存'); return refresh(); }
+      toast(r.msg || '保存失败', 'err');
+    }).catch(function(){ toast('保存失败，请检查网络', 'err'); })
+      .then(function(){ btn.disabled = false; });
+  }
+
+  function runCheck(){
+    api('check').then(function(r){
+      toast(r.msg || '已开始');
+      refresh();
+      setTimeout(refresh, 1200);
+    }).catch(function(){ toast('启动失败', 'err'); });
+  }
+
+  function repairOne(dom){
+    api('repair', { domain: dom }).then(function(r){
+      toast(r.msg || '已开始');
+      refresh();
+    }).catch(function(){ toast('启动失败', 'err'); });
+  }
+
+  // ---------------- 绑定 ----------------
+  $('btnSave').addEventListener('click', save);
+  $('btnCheck').addEventListener('click', runCheck);
+  $('btnRepairAll').addEventListener('click', function(){
+    api('repair').then(function(r){ toast(r.msg || '已开始'); refresh(); })
+      .catch(function(){ toast('启动失败', 'err'); });
+  });
+  $('btnApply').addEventListener('click', function(){
+    api('apply').then(function(r){ toast(r.msg || '完成'); refresh(); })
+      .catch(function(){ toast('操作失败', 'err'); });
+  });
+  $('btnRestore').addEventListener('click', function(){
+    if (!confirm('确定要移除托管块、把 /etc/hosts 还原吗？\n还原后 GitHub 解析会回到运营商 DNS 的结果。')) return;
+    api('restore').then(function(r){ toast(r.msg || '已还原'); refresh(); })
+      .catch(function(){ toast('操作失败', 'err'); });
+  });
+  $('btnTarget').addEventListener('click', function(){
+    toast('正在测试…');
+    api('target').then(function(r){ toast(r.msg || '完成'); refresh(); loadLog(); })
+      .catch(function(){ toast('测试失败', 'err'); });
+  });
+  $('btnLog').addEventListener('click', loadLog);
+
+  $('swMain').addEventListener('change', function(){
+    var on = this.checked;
+    api('save', { enabled: on ? '1' : '0' }).then(function(){
+      toast(on ? '定时检测已开启' : '定时检测已暂停');
+      refresh();
+    }).catch(function(){ toast('操作失败', 'err'); });
+  });
+
+  $('inSources').addEventListener('change', function(){ /* 由保存按钮统一提交 */ });
+
+  $('chipsInterval').addEventListener('click', function(ev){
+    var c = ev.target.closest('.chip');
+    if (!c) return;
+    $('inInterval').value = c.dataset.v;
+    [].forEach.call(this.querySelectorAll('.chip'), function(x){
+      x.dataset.on = (x === c) ? '1' : '0';
+    });
+  });
+
+  $('rows').addEventListener('click', function(ev){
+    var b = ev.target.closest('[data-repair]');
+    if (!b) return;
+    repairOne(b.dataset.repair);
+  });
+
+  // 轮询：检测中 1.5s，空闲 12s
+  function loop(){
+    refresh().then(function(){
+      var st = state;
+      var fast = st && (st.checking || st.busy);
+      setTimeout(loop, fast ? 1500 : 12000);
+    });
+  }
+
+  refresh().then(loadLog).then(loop);
+  setInterval(function(){ if (!document.hidden) loadLog(); }, 6000);
+  document.addEventListener('visibilitychange', function(){ if (!document.hidden) refresh(); });
+})();
+</script>
+</body>
+</html>

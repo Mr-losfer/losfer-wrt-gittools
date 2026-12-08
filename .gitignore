@@ -1,0 +1,8 @@
+*.ipk
+*.apk
+*.tar.gz
+.sdk/
+openwrt-sdk-*/
+bin/
+tmp/
+.DS_Store

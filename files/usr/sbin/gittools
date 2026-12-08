@@ -1,0 +1,802 @@
+#!/bin/sh
+# ---------------------------------------------------------------------------
+# losfer-wrt-gittools - Git 访问异常处理工具（核心逻辑）
+#
+# 原理：
+#   1. 用 DoH（阿里 / 腾讯 / Google，直接打 IP，不依赖本机 DNS）拿到
+#      GitHub 各域名的真实 IP 候选；
+#   2. 对候选 IP 逐个用 `curl --resolve` 做真实 TCP + TLS + HTTP 探测，
+#      TLS 要能通过 github.com 的证书校验，所以被污染/劫持的 IP 会被丢掉；
+#   3. 把延迟最低的 IP 写进 /etc/hosts 的托管标记块，然后 reload dnsmasq，
+#      于是路由器自身和所有连这台 WiFi 的设备都按这份解析走（等同改 hosts）。
+#
+# 兼容：ImmortalWrt / OpenWrt 21.02+（busybox ash + curl + dnsmasq）
+# ---------------------------------------------------------------------------
+
+GITTOOLS_ROOT="${GITTOOLS_ROOT:-}"
+
+HOSTS="$GITTOOLS_ROOT/etc/hosts"
+CFG_FILE="$GITTOOLS_ROOT/etc/config/gittools"
+STATE_DIR="$GITTOOLS_ROOT/etc/gittools"
+STATE="$STATE_DIR/state.conf"
+LOG_DIR="$GITTOOLS_ROOT/tmp/log"
+LOG="$LOG_DIR/gittools.log"
+RUN_DIR="$GITTOOLS_ROOT/var/run"
+RUN="$RUN_DIR/gittools"
+LOCK="$RUN_DIR/lock"
+NFT_DROPIN="$GITTOOLS_ROOT/usr/share/nftables.d/ruleset-post/95-gittools.nft"
+
+MARK_BEGIN="# BEGIN losfer-gittools (auto-generated, do not edit)"
+MARK_END="# END losfer-gittools"
+
+DEFAULT_DOMAINS="github.com api.github.com codeload.github.com raw.githubusercontent.com objects.githubusercontent.com github.githubassets.com"
+DEFAULT_SOURCES="ali tencent google"
+DEFAULT_TARGET="https://github.com/Mr-losfer"
+
+PROBE_TRIES=3
+PROBE_TIMEOUT=5
+PROBE_CONNECT_TIMEOUT=3
+PROBE_BATCH=4
+DOH_TIMEOUT=4
+
+# 兜底种子（仅 github.com，DoH 全挂时尝试；仍要过 TLS 校验才会采用）
+SEED_github_com="20.205.243.166 140.82.113.4 20.27.177.113 4.237.22.38 20.200.245.247"
+
+# --------------------------------------------------------------------------
+# 基础设施
+# --------------------------------------------------------------------------
+log() {
+	mkdir -p "$LOG_DIR" 2>/dev/null
+	printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null
+	sz=$(wc -c <"$LOG" 2>/dev/null | tr -d ' ')
+	if [ -n "$sz" ] && [ "$sz" -gt 262144 ] 2>/dev/null; then
+		tail -n 800 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+}
+
+jesc() {
+	printf '%s' "$1" | tr -d '\r' | awk 'BEGIN{ORS=""} {
+		gsub(/\\/,"\\\\"); gsub(/"/,"\\\"");
+		if (NR>1) printf "\\n";
+		printf "%s", $0 }'
+}
+
+prepare_dirs() {
+	mkdir -p "$STATE_DIR" "$LOG_DIR" "$RUN_DIR" 2>/dev/null
+	[ -f "$HOSTS" ] || : >"$HOSTS"
+}
+
+cfg_get() {
+	v=$(sed -n "s/^[[:space:]]*option[[:space:]]*$1[[:space:]]*//p" "$CFG_FILE" 2>/dev/null | tr -d "'\"" | tail -n 1)
+	[ -z "$v" ] && v="$2"
+	printf '%s' "$v"
+}
+
+write_default_cfg() {
+	mkdir -p "$(dirname "$CFG_FILE")" 2>/dev/null
+	cat >"$CFG_FILE" <<EOF
+config gittools 'main'
+	option enabled '1'
+	option interval '3600'
+	option curl_target '$DEFAULT_TARGET'
+	option domains '$DEFAULT_DOMAINS'
+	option sources '$DEFAULT_SOURCES'
+	option hijack '0'
+	option icmp_check '1'
+	option auto_repair '1'
+	option ping_count '2'
+	option curl_timeout '6'
+EOF
+}
+
+load_cfg() {
+	[ -f "$CFG_FILE" ] || write_default_cfg
+	ENABLED=$(cfg_get enabled 1)
+	INTERVAL=$(cfg_get interval 3600)
+	CURL_TARGET=$(cfg_get curl_target "$DEFAULT_TARGET")
+	DOMAINS=$(cfg_get domains "$DEFAULT_DOMAINS")
+	SOURCES=$(cfg_get sources "$DEFAULT_SOURCES")
+	HIJACK=$(cfg_get hijack 0)
+	ICMP_CHECK=$(cfg_get icmp_check 1)
+	AUTO_REPAIR=$(cfg_get auto_repair 1)
+	PING_COUNT=$(cfg_get ping_count 2)
+	CURL_TIMEOUT=$(cfg_get curl_timeout 6)
+	case "$INTERVAL" in '' | *[!0-9]*) INTERVAL=3600 ;; esac
+	[ "$INTERVAL" -lt 60 ] 2>/dev/null && INTERVAL=3600
+	case "$CURL_TIMEOUT" in '' | *[!0-9]*) CURL_TIMEOUT=6 ;; esac
+}
+
+cfg_set() {
+	key="$1"
+	val="$2"
+	[ -f "$CFG_FILE" ] || write_default_cfg
+	AK="$key" AV="$val" awk '
+		BEGIN { k = ENVIRON["AK"]; v = ENVIRON["AV"]; done = 0 }
+		$1 == "option" && $2 == k { printf "\toption %s %c%s%c\n", k, 39, v, 39; done = 1; next }
+		{ print }
+		END { if (!done) printf "\toption %s %c%s%c\n", k, 39, v, 39 }
+	' "$CFG_FILE" >"$CFG_FILE.new" && mv "$CFG_FILE.new" "$CFG_FILE"
+}
+
+# 互斥锁：防止 UI 连点 / 守护进程与手动检测同时跑
+lock_acquire() {
+	mkdir -p "$RUN_DIR" 2>/dev/null
+	if mkdir "$LOCK" 2>/dev/null; then
+		echo $$ >"$LOCK/pid"
+		return 0
+	fi
+	# 陈旧锁（持有者已死或超 10 分钟）自动回收
+	op=$(cat "$LOCK/pid" 2>/dev/null)
+	if [ -n "$op" ] && ! kill -0 "$op" 2>/dev/null; then
+		rm -rf "$LOCK"
+		mkdir "$LOCK" 2>/dev/null && echo $$ >"$LOCK/pid" && return 0
+	fi
+	return 1
+}
+
+lock_release() { rm -rf "$LOCK" 2>/dev/null; }
+
+# --------------------------------------------------------------------------
+# hosts 托管块
+# --------------------------------------------------------------------------
+state_get() {
+	[ -f "$STATE" ] || return 0
+	awk -F'|' -v d="$1" -v f="$2" '
+		$1 == d {
+			if (f == "ip") print $2; else if (f == "lat") print $3;
+			else if (f == "https") print $4; else if (f == "ping") print $5;
+			else if (f == "ts") print $6;
+			exit }' "$STATE"
+}
+
+state_set() {
+	[ -f "$STATE" ] || : >"$STATE"
+	awk -F'|' -v d="$1" '$1 != d' "$STATE" >"$STATE.tmp" 2>/dev/null
+	[ -f "$STATE.tmp" ] && mv "$STATE.tmp" "$STATE"
+	printf '%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5" "$(date +%s)" >>"$STATE"
+}
+
+block_gen() {
+	printf '%s\n' "$MARK_BEGIN"
+	for d in $DOMAINS; do
+		ip=$(state_get "$d" ip)
+		[ -n "$ip" ] && printf '%s\t%s\n' "$ip" "$d"
+	done
+	printf '%s\n' "$MARK_END"
+}
+
+block_current() {
+	[ -f "$HOSTS" ] || return 0
+	awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+		$0 == b { inb = 1; next }
+		$0 == e { inb = 0; next }
+		inb == 1 { print }' "$HOSTS"
+}
+
+apply_hosts() {
+	prepare_dirs
+	cnt=0
+	for d in $DOMAINS; do
+		[ -n "$(state_get "$d" ip)" ] && cnt=$((cnt + 1))
+	done
+	if [ "$cnt" -eq 0 ]; then
+		log "apply: 状态里没有可用 IP，跳过 hosts 写入"
+		return 1
+	fi
+
+	if [ "$(block_current)" = "$(block_gen | sed '1d;$d')" ]; then
+		log "apply: hosts 托管块无变化，跳过 dnsmasq reload"
+		return 0
+	fi
+
+	block_gen >"$RUN_DIR/.hostsblock" 2>/dev/null
+	awk -v b="$MARK_BEGIN" -v e="$MARK_END" -v body="$RUN_DIR/.hostsblock" '
+		$0 == b { skip = 1; next }
+		$0 == e { skip = 0; next }
+		skip != 1 { n++; lines[n] = $0 }
+		END {
+			while (n > 0 && lines[n] == "") n--
+			for (i = 1; i <= n; i++) print lines[i]
+			while ((getline l < body) > 0) print l
+		}' "$HOSTS" >"$HOSTS.new"
+
+	if [ -s "$HOSTS.new" ]; then
+		cat "$HOSTS.new" >"$HOSTS"
+		rm -f "$HOSTS.new" "$RUN_DIR/.hostsblock"
+		reload_dns
+		log "apply: 已写入 $cnt 条 hosts 记录并 reload dnsmasq"
+		return 0
+	fi
+	rm -f "$HOSTS.new" "$RUN_DIR/.hostsblock"
+	log "apply: 生成 hosts 失败"
+	return 1
+}
+
+restore_hosts() {
+	prepare_dirs
+	awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+		$0 == b { skip = 1; next }
+		$0 == e { skip = 0; next }
+		skip != 1 { n++; lines[n] = $0 }
+		END {
+			while (n > 0 && lines[n] == "") n--
+			for (i = 1; i <= n; i++) print lines[i]
+		}' "$HOSTS" >"$HOSTS.new" 2>/dev/null
+	[ -s "$HOSTS.new" ] && cat "$HOSTS.new" >"$HOSTS"
+	rm -f "$HOSTS.new"
+	: >"$STATE"
+	reload_dns
+	log "restore: 已移除托管块并 reload dnsmasq"
+}
+
+reload_dns() {
+	[ -n "$GITTOOLS_ROOT" ] && return 0
+	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1
+	return 0
+}
+
+# --------------------------------------------------------------------------
+# DoH 解析
+# --------------------------------------------------------------------------
+doh_ips() { # doh_ips <source> <domain>
+	case "$1" in
+	ali) url="https://223.5.5.5/resolve?name=$2&type=A" ;;
+	tencent) url="https://119.29.29.29/dns-query?name=$2&type=A" ;;
+	google) url="https://8.8.8.8/resolve?name=$2&type=A" ;;
+	cf) url="https://1.1.1.1/dns-query?name=$2&type=A" ;;
+	dohpub) url="https://1.12.12.12/dns-query?name=$2&type=A" ;;
+	*) return 0 ;;
+	esac
+	curl -s -m "$DOH_TIMEOUT" -H 'accept: application/dns-json' "$url" 2>/dev/null |
+		grep -oE '"[dD]ata":"[0-9]{1,3}(\.[0-9]{1,3}){3}"' |
+		sed 's/.*:"//; s/"//' |
+		grep -vE '^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|224\.|255\.)' |
+		awk '!seen[$0]++'
+}
+
+# --------------------------------------------------------------------------
+# 探测
+# --------------------------------------------------------------------------
+probe_ip() { # probe_ip <domain> <ip> -> 打印毫秒；失败返回 1
+	prefix="$1"
+	ip="$2"
+	try=0
+	while [ "$try" -lt "$PROBE_TRIES" ]; do
+		try=$((try + 1))
+		out=$(curl -s -I -o /dev/null \
+			-m "$PROBE_TIMEOUT" --connect-timeout "$PROBE_CONNECT_TIMEOUT" \
+			--resolve "$prefix:443:$ip" \
+			-w '%{time_appconnect} %{http_code}' "https://$prefix/" 2>/dev/null)
+		rc=$?
+		code=$(printf '%s' "$out" | awk '{print $2}')
+		tc=$(printf '%s' "$out" | awk '{print $1}')
+		case "$code" in '' | 000) continue ;; esac
+		case "$tc" in '' | 0.000000 | 0) continue ;; esac
+		[ "$rc" -ne 0 ] && continue
+		printf '%s' "$tc" | awk '{printf "%d", $1 * 1000}'
+		return 0
+	done
+	return 1
+}
+
+probe_best() { # probe_best <domain> <ip...> -> "ip lat"，取延迟最低；全失败返回空
+	d="$1"
+	shift
+	td="$RUN_DIR/.probe.$$"
+	rm -rf "$td"
+	mkdir -p "$td" 2>/dev/null
+	i=0
+	n=0
+	for ip in "$@"; do
+		i=$((i + 1))
+		(
+			ms=$(probe_ip "$d" "$ip" 2>/dev/null) &&
+				printf '%s %s\n' "$ip" "$ms" >"$td/r.$i"
+		) &
+		n=$((n + 1))
+		if [ "$n" -ge "$PROBE_BATCH" ]; then
+			wait
+			n=0
+		fi
+	done
+	wait
+	if [ -d "$td" ]; then
+		cat "$td"/r.* 2>/dev/null | awk 'NF == 2' | sort -k2 -n | head -n 1
+	fi
+	rm -rf "$td"
+}
+
+add_unique() { # add_unique <已有串> <新串> -> 打印合并后空格分隔串
+	printf '%s %s\n' "$1" "$2" | tr ' ' '\n' | grep -v '^$' | awk '!seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'
+}
+
+ping_ok() {
+	[ "$ICMP_CHECK" = "1" ] || { echo "skip"; return 0; }
+	[ -n "$GITTOOLS_ROOT" ] && { echo "skip"; return 0; }
+	ping -c "$PING_COUNT" -W 2 "$1" >/dev/null 2>&1 && echo "ok" || echo "fail"
+}
+
+https_ok() { # https_ok <domain> -> 打印毫秒；失败返回 1（走当前系统解析，即真实链路）
+	prefix="$1"
+	try=0
+	while [ "$try" -lt "$PROBE_TRIES" ]; do
+		try=$((try + 1))
+		out=$(curl -s -I -o /dev/null -m "$CURL_TIMEOUT" --connect-timeout "$PROBE_CONNECT_TIMEOUT" \
+			-w '%{time_appconnect} %{http_code}' "https://$prefix/" 2>/dev/null)
+		rc=$?
+		code=$(printf '%s' "$out" | awk '{print $2}')
+		tc=$(printf '%s' "$out" | awk '{print $1}')
+		case "$code" in '' | 000) continue ;; esac
+		[ "$rc" -ne 0 ] && continue
+		printf '%s' "$tc" | awk '{printf "%d", $1 * 1000}'
+		return 0
+	done
+	return 1
+}
+
+target_test() { # target_test -> "code ms"
+	try=0
+	while [ "$try" -lt 2 ]; do
+		try=$((try + 1))
+		out=$(curl -s -o /dev/null -m 15 --connect-timeout 6 \
+			-w '%{http_code} %{time_total}' "$CURL_TARGET" 2>/dev/null)
+		rc=$?
+		code=$(printf '%s' "$out" | awk '{print $1}')
+		tm=$(printf '%s' "$out" | awk '{print $2}')
+		case "$code" in '' | 000) continue ;; esac
+		[ "$rc" -ne 0 ] && continue
+		printf '%s %s' "$code" "$(printf '%s' "$tm" | awk '{printf "%d", $1 * 1000}')"
+		return 0
+	done
+	printf '000 0'
+	return 1
+}
+
+# --------------------------------------------------------------------------
+# 修复
+# --------------------------------------------------------------------------
+repair_domain() { # repair_domain <domain> -> "ip lat" 或失败
+	d="$1"
+	cur=$(state_get "$d" ip)
+
+	# ① 现有 IP 还通，就不折腾
+	if [ -n "$cur" ]; then
+		if ms=$(probe_ip "$d" "$cur" 2>/dev/null); then
+			log "repair: $d 沿用当前 IP $cur (${ms}ms)"
+			state_set "$d" "$cur" "$ms" "pending" "$(ping_ok "$d")"
+			printf '%s %s' "$cur" "$ms"
+			return 0
+		fi
+		log "repair: $d 当前 IP $cur 已不可用，开始重新解析"
+	else
+		log "repair: $d 开始解析（来源 $SOURCES）"
+	fi
+
+	# ② 按来源阶梯式尝试：先快源，拿到候选就立刻探测
+	tried=""
+	for s in $SOURCES; do
+		cands=$(doh_ips "$s" "$d")
+		[ -z "$cands" ] && continue
+		fresh=""
+		for ip in $cands; do
+			case " $tried " in *" $ip "*) continue ;; esac
+			fresh="$fresh $ip"
+		done
+		fresh=$(printf '%s' "$fresh" | sed 's/^ *//')
+		[ -z "$fresh" ] && continue
+		best=$(probe_best "$d" $fresh)
+		if [ -n "$best" ]; then
+			state_set "$d" "$(printf '%s' "$best" | awk '{print $1}')" \
+				"$(printf '%s' "$best" | awk '{print $2}')" "pending" "$(ping_ok "$d")"
+			printf '%s' "$best"
+			log "repair: $d -> $best（来源 $s）"
+			return 0
+		fi
+		tried=$(add_unique "$tried" "$fresh")
+		log "repair: $d 来源 $s 的候选都不可用（${fresh}）"
+	done
+
+	# ③ 兜底种子
+	if [ "$d" = "github.com" ]; then
+		best=$(probe_best "$d" $SEED_github_com)
+		if [ -n "$best" ]; then
+			state_set "$d" "$(printf '%s' "$best" | awk '{print $1}')" \
+				"$(printf '%s' "$best" | awk '{print $2}')" "pending" "$(ping_ok "$d")"
+			printf '%s' "$best"
+			log "repair: $d -> $best（兜底种子）"
+			return 0
+		fi
+	fi
+	log "repair: $d 没有找到可用 IP"
+	return 1
+}
+
+verify_domain() { # verify_domain <domain> —— 写 hosts 之后用真实链路复检并落状态
+	d="$1"
+	ip=$(state_get "$d" ip)
+	p=$(ping_ok "$d")
+	if ms=$(https_ok "$d" 2>/dev/null); then
+		state_set "$d" "$ip" "$ms" "ok" "$p"
+		return 0
+	fi
+	state_set "$d" "$ip" "" "fail" "$p"
+	return 1
+}
+
+cmd_repair() {
+	load_cfg
+	prepare_dirs
+	want="$1"
+	if ! lock_acquire; then
+		log "repair: 已有任务在跑，跳过"
+		printf 'busy'
+		return 1
+	fi
+	changed=0
+	for d in $DOMAINS; do
+		[ -n "$want" ] && [ "$d" != "$want" ] && continue
+		r=$(repair_domain "$d")
+		[ -n "$r" ] && changed=1
+	done
+	if [ "$changed" = "1" ]; then
+		apply_hosts
+		for d in $DOMAINS; do
+			[ -n "$want" ] && [ "$d" != "$want" ] && continue
+			verify_domain "$d"
+		done
+	else
+		log "repair: 没有取得任何可用 IP，hosts 保持原样"
+	fi
+	cfg_set last_run "$(date +%s)"
+	lock_release
+	printf '%s' "$changed"
+}
+
+cmd_check() {
+	load_cfg
+	prepare_dirs
+	if ! lock_acquire; then
+		log "check: 已有任务在跑，跳过本轮"
+		return 1
+	fi
+	: >"$RUN_DIR/checking" 2>/dev/null
+	log "check: 开始检测，域名 $(printf '%s' "$DOMAINS" | wc -w | tr -d ' ') 个"
+
+	# ① 首次运行 / 新加域名：还没有 IP 的先解析出来
+	changed=0
+	for d in $DOMAINS; do
+		if [ -z "$(state_get "$d" ip)" ]; then
+			log "check: $d 尚无记录，先解析并优选 IP"
+			r=$(repair_domain "$d")
+			[ -n "$r" ] && changed=1
+		fi
+	done
+
+	# ② 用当前链路实测（真·能不能访问）
+	fails=""
+	for d in $DOMAINS; do
+		ip=$(state_get "$d" ip)
+		p=$(ping_ok "$d")
+		if ms=$(https_ok "$d" 2>/dev/null); then
+			state_set "$d" "$ip" "$ms" "ok" "$p"
+		else
+			state_set "$d" "$ip" "" "fail" "$p"
+			fails="$fails $d"
+			log "check: $d 请求失败，判定异常"
+		fi
+	done
+
+	# ③ curl 目标自检
+	tt=$(target_test)
+	tcode=$(printf '%s' "$tt" | awk '{print $1}')
+	tms=$(printf '%s' "$tt" | awk '{print $2}')
+
+	# ④ 有异常且允许自动修复 → 重新优选
+	if [ -n "$fails" ] && [ "$AUTO_REPAIR" = "1" ]; then
+		log "check: 异常域名:$fails → 自动修复"
+		for d in $fails; do
+			# 强制换 IP：先清掉当前记录，避免 repair 沿用坏 IP
+			state_set "$d" "" "" "fail" "$(ping_ok "$d")"
+			r=$(repair_domain "$d")
+			[ -n "$r" ] && changed=1
+		done
+	fi
+
+	# ⑤ 写 hosts（有变化才 reload dnsmasq），再复检
+	if [ "$changed" = "1" ]; then
+		apply_hosts
+		for d in $DOMAINS; do
+			verify_domain "$d"
+		done
+	else
+		log "check: IP 无变化，跳过 hosts 写入"
+	fi
+
+	fails=""
+	for d in $DOMAINS; do
+		[ "$(state_get "$d" https)" = "ok" ] || fails="$fails $d"
+	done
+	cfg_set last_run "$(date +%s)"
+	cfg_set last_target_code "${tcode:-0}"
+	cfg_set last_target_ms "${tms:-0}"
+	if [ -z "$fails" ]; then
+		cfg_set last_result "ok"
+		log "check: 全部正常（curl 目标 ${tcode} / ${tms}ms）"
+	else
+		cfg_set last_result "fail"
+		log "check: 仍有异常:$fails"
+	fi
+	rm -f "$RUN_DIR/checking"
+	lock_release
+	[ -n "$GITTOOLS_ROOT" ] || uci -q commit gittools 2>/dev/null
+	return 0
+}
+
+# --------------------------------------------------------------------------
+# DNS 劫持（可选）
+# --------------------------------------------------------------------------
+lan_iface() {
+	i=$(uci -q get network.lan.device 2>/dev/null)
+	[ -z "$i" ] && i=$(uci -q get network.lan.ifname 2>/dev/null)
+	[ -z "$i" ] && i="br-lan"
+	printf '%s' "$i"
+}
+
+hijack_on() {
+	if ! command -v nft >/dev/null 2>&1 || [ ! -x /sbin/fw4 ]; then
+		log "hijack: 当前系统不是 fw4 + nftables，跳过"
+		return 1
+	fi
+	iface=$(lan_iface)
+	mkdir -p "$(dirname "$NFT_DROPIN")" 2>/dev/null
+	cat >"$NFT_DROPIN" <<EOF
+chain gittools_dnshijack {
+	meta nfproto ipv4 iifname "$iface" udp dport 53 redirect to :53 comment "losfer-gittools dns hijack"
+	meta nfproto ipv4 iifname "$iface" tcp dport 53 redirect to :53 comment "losfer-gittools dns hijack"
+	meta nfproto ipv6 iifname "$iface" udp dport 53 redirect to :53 comment "losfer-gittools dns hijack"
+	meta nfproto ipv6 iifname "$iface" tcp dport 53 redirect to :53 comment "losfer-gittools dns hijack"
+}
+EOF
+	{
+		echo "table inet gittools_validate {"
+		cat "$NFT_DROPIN"
+		echo "}"
+	} >"$RUN_DIR/nfttest" 2>/dev/null
+	if ! nft -c -f "$RUN_DIR/nfttest" >/dev/null 2>&1; then
+		rm -f "$RUN_DIR/nfttest" "$NFT_DROPIN"
+		log "hijack: nft 语法预检失败，已回滚"
+		return 1
+	fi
+	rm -f "$RUN_DIR/nfttest"
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	if nslookup github.com 127.0.0.1 >/dev/null 2>&1; then
+		log "hijack: 已启用（接口 $iface），DNS 自检通过"
+		return 0
+	fi
+	rm -f "$NFT_DROPIN"
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	log "hijack: 启用后 DNS 自检失败，已自动回滚"
+	return 1
+}
+
+hijack_off() {
+	[ -f "$NFT_DROPIN" ] || return 0
+	rm -f "$NFT_DROPIN"
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	log "hijack: 已关闭并回滚防火墙规则"
+	return 0
+}
+
+apply_hijack() {
+	case "$HIJACK" in
+	1) hijack_on ;;
+	*) hijack_off ;;
+	esac
+}
+
+# --------------------------------------------------------------------------
+# 配置导入（CGI 通过 GT_* 环境变量传入）
+# --------------------------------------------------------------------------
+sanitize_domains() {
+	printf '%s' "$1" | tr ' ,;\n\t' '     ' | tr -s ' ' '\n' |
+		grep -E '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$' |
+		awk '!seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'
+}
+
+cmd_config_import() {
+	prepare_dirs
+	[ -f "$CFG_FILE" ] || write_default_cfg
+	old_hijack=$(cfg_get hijack 0)
+
+	[ -n "${GT_ENABLED:-}" ] && cfg_set enabled "$([ "$GT_ENABLED" = "1" ] && echo 1 || echo 0)"
+	if [ -n "${GT_INTERVAL:-}" ]; then
+		case "$GT_INTERVAL" in
+		'' | *[!0-9]*) : ;;
+		*)
+			[ "$GT_INTERVAL" -lt 60 ] && GT_INTERVAL=60
+			[ "$GT_INTERVAL" -gt 604800 ] && GT_INTERVAL=604800
+			cfg_set interval "$GT_INTERVAL"
+			;;
+		esac
+	fi
+	if [ -n "${GT_TARGET:-}" ]; then
+		case "$GT_TARGET" in
+		https://* | http://*) cfg_set curl_target "$GT_TARGET" ;;
+		esac
+	fi
+	if [ -n "${GT_DOMAINS:-}" ]; then
+		nd=$(sanitize_domains "$GT_DOMAINS")
+		[ -n "$nd" ] && cfg_set domains "$nd"
+	fi
+	if [ -n "${GT_SOURCES:-}" ]; then
+		ns=""
+		for s in $GT_SOURCES; do
+			case "$s" in
+			ali | tencent | google | cf | dohpub) ns="$ns $s" ;;
+			esac
+		done
+		ns=$(printf '%s' "$ns" | sed 's/^ *//')
+		[ -n "$ns" ] && cfg_set sources "$ns"
+	fi
+	[ -n "${GT_HIJACK:-}" ] && cfg_set hijack "$([ "$GT_HIJACK" = "1" ] && echo 1 || echo 0)"
+	[ -n "${GT_ICMP:-}" ] && cfg_set icmp_check "$([ "$GT_ICMP" = "1" ] && echo 1 || echo 0)"
+	[ -n "${GT_AUTOREPAIR:-}" ] && cfg_set auto_repair "$([ "$GT_AUTOREPAIR" = "1" ] && echo 1 || echo 0)"
+
+	[ -n "$GITTOOLS_ROOT" ] || uci -q commit gittools 2>/dev/null
+	load_cfg
+	[ "$HIJACK" != "$old_hijack" ] && apply_hijack
+	log "config: 已更新（间隔 ${INTERVAL}s / 域名 $(printf '%s' "$DOMAINS" | wc -w | tr -d ' ') 个 / 来源 $SOURCES）"
+	printf 'ok'
+}
+
+# --------------------------------------------------------------------------
+# 输出
+# --------------------------------------------------------------------------
+cmd_status() {
+	load_cfg
+	printf 'ENABLED %s\n' "$ENABLED"
+	printf 'INTERVAL %s\n' "$INTERVAL"
+	printf 'TARGET %s\n' "$CURL_TARGET"
+	printf 'DOMAINS %s\n' "$DOMAINS"
+	printf 'SOURCES %s\n' "$SOURCES"
+	printf 'HIJACK %s\n' "$HIJACK"
+	printf 'ICMP %s\n' "$ICMP_CHECK"
+	printf 'AUTOREPAIR %s\n' "$AUTO_REPAIR"
+	printf 'LASTRUN %s\n' "$(cfg_get last_run 0)"
+	printf 'RESULT %s\n' "$(cfg_get last_result idle)"
+	printf 'TCODE %s\n' "$(cfg_get last_target_code 0)"
+	printf 'TMS %s\n' "$(cfg_get last_target_ms 0)"
+	printf 'BUSY %s\n' "$([ -d "$LOCK" ] && echo 1 || echo 0)"
+	printf 'CHECKING %s\n' "$([ -f "$RUN_DIR/checking" ] && echo 1 || echo 0)"
+	for d in $DOMAINS; do
+		printf 'D %s %s %s %s %s\n' "$d" "$(state_get "$d" ip)" "$(state_get "$d" lat)" \
+			"$(state_get "$d" https)" "$(state_get "$d" ping)"
+	done
+}
+
+cmd_json() {
+	load_cfg
+	hosts_n=$(block_current | grep -c . 2>/dev/null)
+	printf '{"ok":true,"time":%s,"busy":%s,"checking":%s,' "$(date +%s)" \
+		"$([ -d "$LOCK" ] && echo 1 || echo 0)" "$([ -f "$RUN_DIR/checking" ] && echo 1 || echo 0)"
+	printf '"cfg":{"enabled":%s,"interval":%s,"target":"%s","hijack":%s,"icmp":%s,"auto_repair":%s,"sources":"%s"},\n' \
+		"$ENABLED" "$INTERVAL" "$(jesc "$CURL_TARGET")" "$HIJACK" "$ICMP_CHECK" "$AUTO_REPAIR" "$(jesc "$SOURCES")"
+	printf '"last":{"run":%s,"result":"%s","target_code":"%s","target_ms":"%s"},\n' \
+		"$(cfg_get last_run 0)" "$(cfg_get last_result idle)" "$(cfg_get last_target_code 0)" "$(cfg_get last_target_ms 0)"
+	printf '"hosts_count":%s,"items":[' "${hosts_n:-0}"
+	first=1
+	for d in $DOMAINS; do
+		[ "$first" = "1" ] || printf ','
+		first=0
+		printf '{"domain":"%s","ip":"%s","lat":"%s","https":"%s","ping":"%s","ts":"%s"}' \
+			"$(jesc "$d")" "$(state_get "$d" ip)" "$(state_get "$d" lat)" \
+			"$(state_get "$d" https)" "$(state_get "$d" ping)" "$(state_get "$d" ts)"
+	done
+	printf ']}'
+}
+
+cmd_log() {
+	n=${1:-120}
+	case "$n" in '' | *[!0-9]*) n=120 ;; esac
+	printf '{"ok":true,"lines":['
+	if [ -f "$LOG" ]; then
+		tail -n "$n" "$LOG" | awk 'BEGIN{first=1} {
+			line = $0
+			gsub(/\\/, "\\\\", line)
+			gsub(/"/, "\\\"", line)
+			if (!first) printf ","
+			first = 0
+			printf "\"%s\"", line
+		}'
+	fi
+	printf ']}'
+}
+
+cmd_diag() {
+	echo "root=${GITTOOLS_ROOT:-/}"
+	echo "curl=$(command -v curl || echo missing)"
+	echo "nslookup=$(command -v nslookup || echo missing)"
+	echo "nft=$(command -v nft || echo missing)"
+	echo "uci=$(command -v uci || echo missing)"
+	echo "procd=$(command -v procd || echo n/a)"
+	echo "init=$( [ -x /etc/init.d/gittools ] && echo yes || echo no)"
+	echo "marker=$(grep -c "$MARK_BEGIN" "$HOSTS" 2>/dev/null)"
+	echo "state=$(grep -c . "$STATE" 2>/dev/null)"
+	echo "dropin=$([ -f "$NFT_DROPIN" ] && echo yes || echo no)"
+	echo "lan=$(lan_iface)"
+	echo "domains=$(load_cfg >/dev/null 2>&1; printf '%s' "$DOMAINS" | wc -w | tr -d ' ')"
+}
+
+# --------------------------------------------------------------------------
+# 守护进程
+# --------------------------------------------------------------------------
+cmd_daemon() {
+	trap 'log "daemon: 收到停止信号，退出"; lock_release; exit 0' TERM INT
+	load_cfg
+	log "daemon: 启动，检测间隔 ${INTERVAL}s"
+	while :; do
+		load_cfg
+		if [ "$ENABLED" = "1" ]; then
+			cmd_check
+		else
+			rm -f "$RUN_DIR/checking"
+			log "daemon: 已暂停（enabled=0）"
+		fi
+		m0=$(stat -c %Y "$CFG_FILE" 2>/dev/null || echo 0)
+		el=0
+		while [ "$el" -lt "$INTERVAL" ]; do
+			sleep 5
+			el=$((el + 5))
+			m1=$(stat -c %Y "$CFG_FILE" 2>/dev/null || echo 0)
+			if [ "$m1" != "$m0" ]; then
+				log "daemon: 配置有变更，提前进入下一轮"
+				break
+			fi
+		done
+	done
+}
+
+usage() {
+	cat <<EOF
+losfer-wrt-gittools
+用法: gittools <命令>
+  daemon            守护进程（procd 调用，按 interval 周期检测）
+  check             立即检测（异常时按 auto_repair 自动修复）
+  repair [域名]     强制重新解析并写入最优 IP（省略域名为全部）
+  apply             用已有状态重写 hosts 并 reload dnsmasq
+  restore           删除托管块，恢复原始 hosts
+  test              仅测试 curl 目标
+  status            文本状态
+  json              JSON 状态（供管理页 API）
+  log [行数]        最近日志（JSON）
+  hijack on|off     开关 DNS 劫持
+  config-import     从 GT_* 环境变量导入配置
+  diag              环境自检
+EOF
+}
+
+main() {
+	prepare_dirs
+	case "$1" in
+	daemon) cmd_daemon ;;
+	check) cmd_check ;;
+	repair) cmd_repair "${2:-}" ;;
+	apply) load_cfg && prepare_dirs && apply_hosts ;;
+	restore) restore_hosts ;;
+	test) load_cfg && set -- $(target_test) && echo "code=$1 ms=$2" ;;
+	status) cmd_status ;;
+	json) cmd_json ;;
+	log) cmd_log "${2:-120}" ;;
+	hijack) load_cfg && case "$2" in on) hijack_on ;; off) hijack_off ;; *) usage ;; esac ;;
+	config-import) cmd_config_import ;;
+	diag) cmd_diag ;;
+	prepare)
+		load_cfg
+		apply_hosts >/dev/null 2>&1
+		apply_hijack
+		;;
+	*) usage ;;
+	esac
+}
+
+main "$@"
