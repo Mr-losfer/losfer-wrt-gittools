@@ -34,14 +34,21 @@ DoH 取真实 IP  →  TLS 证书校验 + 握手测速优选  →  写 /etc/host
 
 ## 安装
 
-### 方式一：ipk（推荐）
+### 方式一：ipk（推荐，已实机 opkg 验证）
 
-从 [Actions](../../actions) 或 Release 下载 `ipk`：
+从 [Release](../../releases) 或 Actions 产物下载 ipk：
 
 ```sh
-scp *.ipk root@192.168.1.1:/tmp/
+scp gittools_*.ipk luci-app-gittools_*.ipk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
 opkg install /tmp/gittools_*.ipk /tmp/luci-app-gittools_*.ipk
+```
+
+自己打 ipk（无需 SDK，几秒出包）：
+
+```sh
+./build-ipk.sh          # OpenWrt 24.10+（opkg 2024+，tar.gz 格式，已实测）
+./build-ipk.sh --ar     # 23.05 及更早的 ar 格式（未实机验证，谨慎使用）
 ```
 
 ### 方式二：手工安装（免编译，已验证）
@@ -53,7 +60,7 @@ ssh root@192.168.1.1 'sh /tmp/losfer-wrt-gittools/install.sh'
 
 卸载：`sh /tmp/losfer-wrt-gittools/install.sh uninstall`
 
-### 方式三：自己编译
+### 方式三：用 OpenWrt SDK 编译（可选）
 
 ```sh
 # 以 24.10.4 x86_64 SDK 为例（产物是 all 架构，任何平台都能装）
@@ -105,6 +112,13 @@ ls bin/packages/*/gittools/*.ipk
 | `auto_repair` | `1` | 异常时自动换 IP |
 | `curl_timeout` | `6` | 单次探测超时（秒） |
 
+## 打包格式说明
+
+- **24.10 / ImmortalWrt 24.10 的 opkg 只接受 tar.gz 格式 ipk**：外层是 gzip 的 tar，成员为
+  `./debian-binary`、`./control.tar.gz`、`./data.tar.gz`。用传统 `ar` 打包会被判
+  `Malformed package file`（本项目实测踩过，`build-ipk.sh` 默认用这个格式）。
+- 23.05 及更早的 opkg 使用传统 ar 归档；如需请用 `./build-ipk.sh --ar`（未在 23.05 实机验证）。
+
 ## 实测环境与结果
 
 在 **ImmortalWrt 24.10.4 / ramips-mt7621 (mipsel_24kc) / fw4 / dnsmasq-full 2.90 / curl 8.22** 上验证：
@@ -117,6 +131,7 @@ ls bin/packages/*/gittools/*.ipk
 | 局域网 DNS 跟随 | 客户端 `nslookup github.com <任意 DNS>` 均得到托管 IP |
 | DNS 强劫持 | 独立 nft 表生效，设备查 `8.8.8.8` 被拉回路由器；关闭后规则清零 |
 | 未登录访问 | 页面/API 均被 LuCI 拦截（403 / 跳登录） |
+| ipk 安装 | `opkg install` 两个包均成功，服务自动启用，用户配置与 hosts 托管块保留 |
 
 ## 常见问题
 

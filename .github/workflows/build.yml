@@ -9,66 +9,32 @@ on:
 
 jobs:
   build:
-    name: SDK ${{ matrix.release }}
+    name: 打包 ipk
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        release: ['23.05.5', '24.10.4']
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装构建依赖
+      # 本包是 Arch:all 纯脚本包，ipk 只是「tar.gz 里套 control/data」，
+      # 不需要 OpenWrt SDK 交叉编译，几秒即可完成。
+      - name: 构建 ipk
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd build-essential rsync python3
-
-      - name: 下载 OpenWrt SDK
-        run: |
-          set -euo pipefail
-          BASE="https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64/"
-          echo "== 列出 SDK 文件名 =="
-          HTML=$(curl -fsSL --http1.1 --retry 6 --retry-all-errors --retry-delay 3 "$BASE")
-          FILE=$(printf '%s' "$HTML" | grep -oE 'openwrt-sdk-[^"<> ]*\.tar\.(zst|xz)' | sort -u | head -n1)
-          if [ -z "$FILE" ]; then
-            echo "!! 未在目录清单里找到 SDK 文件名"; printf '%s' "$HTML" | grep -o 'openwrt-sdk[^"<]*' | head -5; exit 1
-          fi
-          echo "SDK: $FILE"
-          echo "== 下载（HTTP/1.1 + 断点续传，最多 8 轮）=="
-          ok=0
-          for i in $(seq 1 8); do
-            if curl -fL --http1.1 --connect-timeout 20 --retry 3 --retry-delay 5 \
-                 -C - -o sdk.tar "$BASE$FILE"; then ok=1; break; fi
-            echo "第 $i 轮中断，续传重试…"; sleep 5
+          chmod +x build-ipk.sh
+          ./build-ipk.sh
+          echo "== 内容校验 =="
+          for f in dist/*.ipk; do
+            echo "-- $f"
+            tar -tzf "$f"
+            tar -xzOf "$f" ./control.tar.gz | tar -xzOf - ./control
           done
-          [ "$ok" = "1" ] || { echo "!! SDK 下载失败"; exit 1; }
-          ls -lh sdk.tar
-          mkdir -p sdk
-          case "$FILE" in
-            *.zst) tar --use-compress-program=unzstd -xf sdk.tar -C sdk --strip-components=1 ;;
-            *.xz)  tar -xJf sdk.tar -C sdk --strip-components=1 ;;
-          esac
-          ls sdk | head -5
-
-      - name: 编译 ipk
-        run: |
-          cd sdk
-          echo "src-link gittools ${{ github.workspace }}" >> feeds.conf.default
-          ./scripts/feeds update -a
-          ./scripts/feeds install gittools luci-app-gittools
-          make defconfig
-          make package/gittools/compile V=s -j$(nproc)
-          make package/luci-app-gittools/compile V=s -j$(nproc)
-          find bin/packages -name '*.ipk' -print
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ipk-${{ matrix.release }}
-          path: sdk/bin/packages/**/*.ipk
+          name: ipk
+          path: dist/*.ipk
           if-no-files-found: error
 
       - name: 附加到 Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: sdk/bin/packages/**/*.ipk
+          files: dist/*.ipk

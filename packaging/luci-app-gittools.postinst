@@ -1,0 +1,9 @@
+#!/bin/sh
+# 安装后：清缓存、启用并启动守护进程
+[ -n "$IPKG_INSTROOT" ] && exit 0
+rm -rf /var/run/gittools/lock /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
+[ -x /etc/init.d/gittools ] && {
+	/etc/init.d/gittools enable
+	/etc/init.d/gittools restart
+}
+exit 0
