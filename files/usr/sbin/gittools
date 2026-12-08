@@ -154,6 +154,11 @@ lock_acquire() {
 
 lock_release() { rm -rf "$LOCK" 2>/dev/null; }
 
+# 是否正在检测：以锁为准（进程被杀后不会永久卡在"检测中"）
+is_checking() {
+	[ -d "$LOCK" ] && [ -f "$RUN/checking" ]
+}
+
 # --------------------------------------------------------------------------
 # hosts 托管块
 # --------------------------------------------------------------------------
@@ -746,7 +751,7 @@ cmd_status() {
 	printf 'TCODE %s\n' "$(cfg_get last_target_code 0)"
 	printf 'TMS %s\n' "$(cfg_get last_target_ms 0)"
 	printf 'BUSY %s\n' "$([ -d "$LOCK" ] && echo 1 || echo 0)"
-	printf 'CHECKING %s\n' "$([ -f "$RUN/checking" ] && echo 1 || echo 0)"
+	printf 'CHECKING %s\n' "$(is_checking && echo 1 || echo 0)"
 	for d in $DOMAINS; do
 		printf 'D %s %s %s %s %s\n' "$d" "$(state_get "$d" ip)" "$(state_get "$d" lat)" \
 			"$(state_get "$d" https)" "$(state_get "$d" ping)"
@@ -757,7 +762,7 @@ cmd_json() {
 	load_cfg
 	hosts_n=$(block_current | grep -c . 2>/dev/null)
 	printf '{"ok":true,"time":%s,"busy":%s,"checking":%s,' "$(date +%s)" \
-		"$([ -d "$LOCK" ] && echo 1 || echo 0)" "$([ -f "$RUN/checking" ] && echo 1 || echo 0)"
+		"$([ -d "$LOCK" ] && echo 1 || echo 0)" "$(is_checking && echo 1 || echo 0)"
 	printf '"cfg":{"enabled":%s,"interval":%s,"target":"%s","hijack":%s,"icmp":%s,"auto_repair":%s,"sources":"%s"},\n' \
 		"$ENABLED" "$INTERVAL" "$(jesc "$CURL_TARGET")" "$HIJACK" "$ICMP_CHECK" "$AUTO_REPAIR" "$(jesc "$SOURCES")"
 	printf '"last":{"run":%s,"result":"%s","target_code":"%s","target_ms":"%s"},\n' \
