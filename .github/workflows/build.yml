@@ -25,12 +25,30 @@ jobs:
 
       - name: 下载 OpenWrt SDK
         run: |
+          set -euo pipefail
           BASE="https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64/"
-          FILE=$(curl -fsSL "$BASE" | grep -oE 'openwrt-sdk-[^"]*Linux-x86_64\.tar\.zst' | head -n1)
+          echo "== 列出 SDK 文件名 =="
+          HTML=$(curl -fsSL --http1.1 --retry 6 --retry-all-errors --retry-delay 3 "$BASE")
+          FILE=$(printf '%s' "$HTML" | grep -oE 'openwrt-sdk-[^"<> ]*\.tar\.(zst|xz)' | sort -u | head -n1)
+          if [ -z "$FILE" ]; then
+            echo "!! 未在目录清单里找到 SDK 文件名"; printf '%s' "$HTML" | grep -o 'openwrt-sdk[^"<]*' | head -5; exit 1
+          fi
           echo "SDK: $FILE"
-          curl -fSL -o sdk.tar.zst "$BASE$FILE"
+          echo "== 下载（HTTP/1.1 + 断点续传，最多 8 轮）=="
+          ok=0
+          for i in $(seq 1 8); do
+            if curl -fL --http1.1 --connect-timeout 20 --retry 3 --retry-delay 5 \
+                 -C - -o sdk.tar "$BASE$FILE"; then ok=1; break; fi
+            echo "第 $i 轮中断，续传重试…"; sleep 5
+          done
+          [ "$ok" = "1" ] || { echo "!! SDK 下载失败"; exit 1; }
+          ls -lh sdk.tar
           mkdir -p sdk
-          tar -xf sdk.tar.zst -C sdk --strip-components=1
+          case "$FILE" in
+            *.zst) tar --use-compress-program=unzstd -xf sdk.tar -C sdk --strip-components=1 ;;
+            *.xz)  tar -xJf sdk.tar -C sdk --strip-components=1 ;;
+          esac
+          ls sdk | head -5
 
       - name: 编译 ipk
         run: |
