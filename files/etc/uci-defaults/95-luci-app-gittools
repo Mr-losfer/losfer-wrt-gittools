@@ -1,6 +1,7 @@
 #!/bin/sh
 # 首次安装后：清掉可能的陈旧锁、启动服务并设为开机自启
 rm -rf /var/run/gittools/lock /var/run/gittools/checking 2>/dev/null
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
 uci -q get gittools.main >/dev/null 2>&1 || {
 	mkdir -p /etc/config
 	printf "config gittools 'main'\n\toption enabled '1'\n" > /etc/config/gittools

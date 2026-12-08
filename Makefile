@@ -30,7 +30,7 @@ define Package/luci-app-gittools
   SUBMENU:=3. Applications
   TITLE:=LuCI support for gittools
   URL:=https://github.com/Mr-losfer/losfer-wrt-gittools
-  DEPENDS:=+gittools +luci-base
+  DEPENDS:=+gittools +luci-base +luci-compat +luci-lua-runtime
 endef
 
 define Package/luci-app-gittools/description
@@ -53,23 +53,21 @@ define Package/gittools/install
 	$(INSTALL_CONF) ./files/etc/config/gittools $(1)/etc/config/gittools
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/95-luci-app-gittools $(1)/etc/uci-defaults/95-luci-app-gittools
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/95-gittools $(1)/etc/hotplug.d/iface/95-gittools
 endef
 
 define Package/luci-app-gittools/install
 	$(INSTALL_DIR) $(1)/www/gittools
 	$(INSTALL_DATA) ./files/www/gittools/index.html $(1)/www/gittools/index.html
-	$(INSTALL_DIR) $(1)/www/cgi-bin
-	$(INSTALL_BIN) ./files/www/cgi-bin/gittools $(1)/www/cgi-bin/gittools
-	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
-	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-gittools.json $(1)/usr/share/luci/menu.d/luci-app-gittools.json
-	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/gittools
-	$(INSTALL_DATA) ./files/www/luci-static/resources/view/gittools/overview.js $(1)/www/luci-static/resources/view/gittools/overview.js
+	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
+	$(INSTALL_DATA) ./files/usr/lib/lua/luci/controller/gittools.lua $(1)/usr/lib/lua/luci/controller/gittools.lua
 endef
 
 define Package/luci-app-gittools/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
-	rm -rf /var/run/gittools/lock
+	rm -rf /var/run/gittools/lock /tmp/luci-indexcache* /tmp/luci-modulecache
 	/etc/init.d/gittools enable 2>/dev/null
 	/etc/init.d/gittools restart 2>/dev/null
 }
@@ -78,7 +76,10 @@ endef
 
 define Package/luci-app-gittools/prerm
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/gittools stop 2>/dev/null
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/gittools stop 2>/dev/null
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+}
 exit 0
 endef
 

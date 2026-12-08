@@ -480,7 +480,7 @@
 (function(){
   'use strict';
 
-  var API = '/cgi-bin/gittools';
+  var API = '/cgi-bin/luci/admin/services/gittools/api';
   var state = null;
   var busy = false;
 
@@ -515,7 +515,9 @@
       headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
       body: body
     }).then(function(r){
-      if (r.status === 403) { $('gate').classList.add('on'); throw new Error('forbidden'); }
+      if (r.status === 401 || r.status === 403) { $('gate').classList.add('on'); throw new Error('forbidden'); }
+      var ct = r.headers.get('content-type') || '';
+      if (ct.indexOf('json') < 0) { $('gate').classList.add('on'); throw new Error('forbidden'); }
       return r.json();
     });
   }
@@ -543,6 +545,7 @@
     if (!st) return 'idle';
     if (st.checking) return 'run';
     if (st.last && st.last.result === 'ok') return 'ok';
+    if (st.last && st.last.result === 'partial') return 'warn';
     if (st.last && st.last.result === 'fail') return 'bad';
     return 'idle';
   }
@@ -556,6 +559,7 @@
     var pill = $('heroPill'), txt = $('heroText');
     pill.dataset.s = v;
     txt.textContent = v === 'ok' ? '运行正常'
+      : v === 'warn' ? '部分异常'
       : v === 'bad' ? '存在异常'
       : v === 'run' ? '检测中…'
       : '未检测';
@@ -567,7 +571,8 @@
     var badN = items.filter(function(i){ return i.https !== 'ok'; }).length;
     $('sState').innerHTML = v === 'ok'
       ? '<span style="color:var(--acc)">正常</span>'
-      : v === 'bad' ? '<span style="color:var(--bad)">' + badN + ' 个异常</span>'
+      : v === 'warn' ? '<span style="color:var(--warn)">' + badN + ' 个异常</span>'
+      : v === 'bad' ? '<span style="color:var(--bad)">全部异常</span>'
       : v === 'run' ? '<span style="color:#a78bfa">检测中</span>'
       : '<span class="dim">未知</span>';
     $('sStateN').textContent = '上次检测 ' + fmtAgo(last.run);
@@ -577,6 +582,7 @@
     $('sTimerN').textContent = String(cfg.enabled) === '1' ? 'procd 守护进程' : '开关已关闭';
 
     var code = String(last.target_code || '0');
+    if (last.result === 'partial') { /* 部分异常时仍展示终检结果 */ }
     $('sTarget').innerHTML = code === '000'
       ? '<span style="color:var(--bad)">失败</span>'
       : code === '0' ? '<span class="dim">—</span>'
